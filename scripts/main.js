@@ -338,13 +338,15 @@ const CONFIG = {
   },
 
   /**
-   * Estruturas geradas: usa Dimension.getGeneratedStructures() (BETA —
-   * @minecraft/server 2.12.0; a API requer o experimento "Beta APIs" ligado
-   * no mundo). É o único método oficial que não depende de heurística de
-   * bloco — devolve o nome real da estrutura gerada (jigsaw) que contém a
-   * posição. IDs conforme @minecraft/vanilla-data MinecraftFeatureTypes.
-   * Vila e Trial Chambers já são tratadas em prioridades próprias (11 e 3)
-   * e não entram aqui.
+   * Todas as estruturas que getGeneratedStructures() expõe atualmente em
+   * @minecraft/vanilla-data. A API agrupa as variantes de templo (pirâmide
+   * do deserto, templo da selva, cabana do pântano e iglu) em `temple`, e
+   * também agrupa as ruínas oceânicas em `ruins`; não há como distingui-las
+   * com precisão sem heurísticas de blocos que geram falsos positivos.
+   *
+   * Vila continua sendo resolvida em resolveAmbientContext() para preservar
+   * as faixas village_day/village_night. Trial Chambers recebe prioridade 3
+   * quando ativa; fora de combate, entra aqui como estrutura normal.
    */
   structureFeatures: {
     "minecraft:mansion": "structure_mansion",
@@ -361,7 +363,42 @@ const CONFIG = {
     "minecraft:trail_ruins": "structure_trail_ruins",
     "minecraft:mineshaft": "structure_mineshaft",
     "minecraft:ruined_portal": "structure_ruined_portal",
-    "minecraft:buried_treasure": "structure_buried_treasure"
+    "minecraft:buried_treasure": "structure_buried_treasure",
+    "minecraft:trial_chambers": "trial_chambers"
+  },
+
+  /**
+   * Ordem determinística quando o motor informa estruturas sobrepostas
+   * (por exemplo, mineshaft dentro de stronghold). A mais específica vence;
+   * assim a música não oscila conforme a ordem interna da API.
+   */
+  structureFeaturePriority: [
+    "minecraft:ancient_city",
+    "minecraft:trial_chambers",
+    "minecraft:end_city",
+    "minecraft:bastion_remnant",
+    "minecraft:fortress",
+    "minecraft:stronghold",
+    "minecraft:mansion",
+    "minecraft:monument",
+    "minecraft:pillager_outpost",
+    "minecraft:temple",
+    "minecraft:trail_ruins",
+    "minecraft:shipwreck",
+    "minecraft:ruins",
+    "minecraft:ruined_portal",
+    "minecraft:buried_treasure",
+    "minecraft:mineshaft"
+  ],
+
+  /**
+   * Ponto de extensão para conteúdo futuro ou add-ons. Ao incluir um ID
+   * aqui, inclua também sua situação em situationToEvent. IDs desconhecidos
+   * são detectados e avisados no log, mas não recebem fallback automático:
+   * isso evita tocar uma faixa errada ou chamar um evento inexistente.
+   */
+  futureStructureFeatures: {
+    // "minecraft:nova_estrutura": "structure_nova_estrutura"
   }
 };
 
@@ -371,6 +408,7 @@ const CONFIG = {
 
 const playerStates = new Map();
 let overworldWeather = "Clear";
+const unconfiguredStructureFeaturesLogged = new Set();
 
 function getState(player) {
   let state = playerStates.get(player.id);
@@ -390,6 +428,7 @@ function getState(player) {
       switchGeneration: 0,
       switching: false,
       trialCache: null,
+      trialStructureCache: null,
       chaseDistances: new Map(),
       chaseUntilTick: 0,
       biomeCacheTick: -1,
@@ -978,6 +1017,41 @@ function isInTrialChambers(player, state) {
 }
 
 /**
+ * Detecta a própria Trial Chamber, sem exigir combate. É usada somente como
+ * fallback quando getGeneratedStructures() não existe: a rota de prioridade
+ * 3 continua exigindo um mob, enquanto a rota genérica de estruturas pode
+ * reconhecer a câmara vazia sem Beta APIs.
+ */
+function isNearTrialChamberStructure(player, state) {
+  const cfg = CONFIG.trialChambers;
+  if (player.dimension.id !== "minecraft:overworld") return false;
+  const now = system.currentTick;
+  if (state.trialStructureCache && now - state.trialStructureCache.tick < cfg.cacheTicks) {
+    return state.trialStructureCache.value;
+  }
+
+  let value = false;
+  const structures = getGeneratedStructuresAt(player, state);
+  if (structures !== null) {
+    value = structures.includes("minecraft:trial_chambers");
+  } else {
+    try {
+      const origin = player.location;
+      const r = cfg.radius;
+      const volume = new BlockVolume(
+        { x: Math.floor(origin.x - r), y: Math.floor(origin.y - r), z: Math.floor(origin.z - r) },
+        { x: Math.floor(origin.x + r), y: Math.floor(origin.y + r), z: Math.floor(origin.z + r) }
+      );
+      value = player.dimension.containsBlock(volume, { includeTypes: cfg.exclusiveBlocks }, true);
+    } catch {
+      value = false;
+    }
+  }
+  state.trialStructureCache = { tick: now, value };
+  return value;
+}
+
+/**
  * Buraco de ametista dentro de caverna: é uma FEATURE de terreno, não uma
  * estrutura jigsaw — getGeneratedStructures() não a devolve (confirmado no
  * enum oficial MinecraftFeatureTypes, que não lista geodos). Melhor método
@@ -1035,30 +1109,59 @@ function isNearAncientCityBlocks(player, state) {
 }
 
 /**
- * Estruturas geradas (mansão, cidade ancestral, monumento, náufrago, bastião,
- * fortaleza, posto de saqueadores, stronghold, cidade do End, templos,
- * ruínas, mineshaft, portal em ruínas, tesouro enterrado): só existe método
- * confiável com getGeneratedStructures() (beta). Sem "Beta APIs" ligado no
- * mundo, devolve null e esta prioridade simplesmente não contribui — cai
- * para a próxima da cadeia (caverna/underwater/clima/vila/floresta/bioma).
- * Não inventei heurística de bloco para as 14 estruturas porque a maioria
- * não tem bloco exclusivo confiável (mansão usa madeira/pedra comuns, por
- * exemplo) — arriscar isso teria o efeito oposto do pedido ("a mais
- * perfeita possível"). Ancient City é a exceção: reinforced_deepslate é um
- * bloco realmente exclusivo dela, então some com OR como reforço — cobre o
- * caso relatado de getGeneratedStructures() não reconhecer túneis de acesso
- * fora do núcleo da estrutura, e funciona mesmo sem a API beta ligada.
+ * Retorna a situação registrada para um ID de estrutura. IDs futuros também
+ * chegam aqui: se ainda não houver faixa configurada, registramos o ID uma
+ * única vez e mantemos o contexto ambiente, em vez de tentar um evento de
+ * som que talvez nem exista no Resource Pack.
+ */
+function situationForStructureFeature(featureId) {
+  const id = String(featureId || "").toLowerCase();
+  const situation = CONFIG.structureFeatures[id] || CONFIG.futureStructureFeatures[id];
+  if (situation && eventForSituation(situation)) return situation;
+
+  // Vila já tem faixas dia/noite e é resolvida mais abaixo, no contexto
+  // ambiente. Não é um aviso nem uma estrutura sem suporte.
+  if (!id || id === "minecraft:village") return null;
+
+  if (!unconfiguredStructureFeaturesLogged.has(id)) {
+    unconfiguredStructureFeaturesLogged.add(id);
+    console.warn(`[DST] Estrutura detectada sem faixa configurada: ${id}. Adicione-a em futureStructureFeatures e situationToEvent.`);
+  }
+  return null;
+}
+
+/**
+ * Estruturas geradas: getGeneratedStructures() é a única leitura oficial que
+ * identifica a estrutura que contém exatamente a posição do jogador. Ela
+ * cobre toda a enumeração vanilla atual; sem a API disponível, somente os
+ * reforços seguros por bloco (Ancient City e Trial Chambers) são usados —
+ * não inventamos heurísticas para madeira, pedra ou baús, que causariam
+ * falsos positivos.
  */
 function detectStructureFeature(player, state) {
   const structures = getGeneratedStructuresAt(player, state);
   if (structures) {
-    for (const featureId of structures) {
-      const situation = CONFIG.structureFeatures[featureId];
+    const ids = structures.map((featureId) => String(featureId).toLowerCase());
+
+    // A ordem retornada pela API não é contrato. Prioridade explícita torna a
+    // escolha estável nas poucas áreas em que estruturas se sobrepõem.
+    for (const featureId of CONFIG.structureFeaturePriority) {
+      if (!ids.includes(featureId)) continue;
+      const situation = situationForStructureFeature(featureId);
+      if (situation) return situation;
+    }
+
+    // Também aceita estruturas futuras/add-ons configurados pelo autor.
+    for (const featureId of ids) {
+      const situation = situationForStructureFeature(featureId);
       if (situation) return situation;
     }
   }
   if (player.dimension.id === "minecraft:overworld" && isNearAncientCityBlocks(player, state)) {
     return "structure_ancient_city";
+  }
+  if (player.dimension.id === "minecraft:overworld" && isNearTrialChamberStructure(player, state)) {
+    return "trial_chambers";
   }
   return null;
 }
