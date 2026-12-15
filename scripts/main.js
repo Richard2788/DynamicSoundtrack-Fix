@@ -133,6 +133,8 @@ const CONFIG = {
     overworld_deep_dark_night: "dst.music.overworld.deep_dark_night",
     overworld_mountain_day: "dst.music.overworld.mountain_day",
     overworld_mountain_night: "dst.music.overworld.mountain_night",
+    // Variantes futuras de vila seguem village_<bioma>_<day|night> e só
+    // devem ser adicionadas quando o mesmo evento existir no Resource Pack.
     village_day: "dst.music.situation.village_day",
     village_night: "dst.music.situation.village_night",
     overworld_creative: "dst.music.overworld.day",
@@ -378,6 +380,17 @@ const CONFIG = {
   },
 
   /**
+   * Candidatos de bioma para vilas. Quando a situação correspondente estiver
+   * registrada em situationToEvent, ela vence a faixa genérica atual. Assim,
+   * adicionar `village_desert_day`, por exemplo, não exige alterar a lógica.
+   * "plains" é o padrão para planícies e para biomas sem grupo específico.
+   */
+  villageBiomeGroups: [
+    "forest", "jungle", "savanna", "snow", "cherry", "pale_garden",
+    "desert", "ocean", "mountain"
+  ],
+
+  /**
    * Ordem determinística quando o motor informa estruturas sobrepostas
    * (por exemplo, mineshaft dentro de stronghold). A mais específica vence;
    * assim a música não oscila conforme a ordem interna da API.
@@ -523,6 +536,31 @@ function timeAwareStructureSituation(featureId) {
   const variants = CONFIG.timeAwareStructureSituations[String(featureId || "").toLowerCase()];
   if (!variants) return null;
   return isDaytime() ? variants.day : variants.night;
+}
+
+function villageBiomeKey(player, state) {
+  const biomeId = getBiomeId(player, state);
+  for (const group of CONFIG.villageBiomeGroups) {
+    if (inGroup(biomeId, group)) return group;
+  }
+  return "plains";
+}
+
+/**
+ * Vilas sempre variam por horário. As faixas atuais são genéricas
+ * (village_day/village_night); ao adicionar um evento de bioma ao mapa, ele
+ * passa a valer automaticamente, sem tentar tocar IDs ainda inexistentes.
+ */
+function villageSituationFor(player, state) {
+  const period = isDaytime() ? "day" : "night";
+  const biomeSituation = `village_${villageBiomeKey(player, state)}_${period}`;
+  if (eventForSituation(biomeSituation)) return biomeSituation;
+  return timeAwareStructureSituation("minecraft:village");
+}
+
+function genericVillageSituation(situation) {
+  const match = String(situation || "").match(/^village(?:_[a-z_]+)?_(day|night)$/);
+  return match ? `village_${match[1]}` : null;
 }
 
 function isInCombat(state) {
@@ -1265,9 +1303,7 @@ function resolveAmbientContext(player, state) {
    * a estrutura oficial via OR — o que existir primeiro basta.
    */
   const inVillageStructure = (getGeneratedStructuresAt(player, state) || []).includes("minecraft:village");
-  if (inVillageStructure || hasNearbyType(player, "minecraft:villager", 40)) {
-    return timeAwareStructureSituation("minecraft:village");
-  }
+  if (inVillageStructure || hasNearbyType(player, "minecraft:villager", 40)) return villageSituationFor(player, state);
   // Prioridade 12 (floresta) checada antes das demais — prioridade 13 (biomas).
   // Um local só pertence a um bioma por vez, então isso não muda o resultado
   // hoje; formaliza a ordem pedida caso as listas de bioma mudem no futuro.
@@ -1311,7 +1347,16 @@ function combatSituationFor(player, state) {
   const ambient = resolveAmbientContext(player, state);
   const base = stripDayNight(ambient);
   const contextual = FLAT_CONTEXT_BASES.has(base) ? `combat_${base}` : `combat_${ambient}`;
-  return eventForSituation(contextual) ? contextual : "combat";
+  if (eventForSituation(contextual)) return contextual;
+
+  // Enquanto não houver uma faixa de combate por bioma da vila, mantém a
+  // faixa atual combat_village_day/night em vez de cair em combat genérico.
+  const genericVillage = genericVillageSituation(ambient);
+  if (genericVillage) {
+    const villageCombat = `combat_${genericVillage}`;
+    if (eventForSituation(villageCombat)) return villageCombat;
+  }
+  return "combat";
 }
 
 /**
@@ -1329,7 +1374,15 @@ function chaseSituationFor(player, state) {
   const ambient = resolveAmbientContext(player, state);
   const base = stripDayNight(ambient);
   const contextual = FLAT_CONTEXT_BASES.has(base) ? `chase_${base}` : `chase_${ambient}`;
-  return eventForSituation(contextual) ? contextual : "chase";
+  if (eventForSituation(contextual)) return contextual;
+
+  // Mesmo comportamento do combate para as faixas atuais de perseguição.
+  const genericVillage = genericVillageSituation(ambient);
+  if (genericVillage) {
+    const villageChase = `chase_${genericVillage}`;
+    if (eventForSituation(villageChase)) return villageChase;
+  }
+  return "chase";
 }
 
 /**
