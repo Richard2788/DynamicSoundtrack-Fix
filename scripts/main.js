@@ -3,10 +3,10 @@
  * Alinhado aos eventos do Resource Pack atual.
  *
  * Motor de transições v5.5:
- * - Transição sequencial por SoundInstance: fade-out, stop e só então fade-in.
+ * - Transição sequencial por SoundInstance: fade-out, silêncio e nova faixa.
  * - Fallback sequencial com stopMusic + gap seguro quando SoundInstance não está disponível.
  * - Geração por jogador para invalidar callbacks atrasados.
- * - Falha ao iniciar a nova faixa não interrompe a faixa atual.
+ * - Se a nova faixa falhar, o estado permanece em silêncio; não há replay antigo.
  */
 
 import {
@@ -35,7 +35,7 @@ const CONFIG = {
   /** 6 segundos exatos após cada hit real (20 ticks = 1 segundo). */
   combatDurationTicks: 120,
 
-  /** Gap conservador usado somente no fallback sem SoundInstance controlável. */
+  /** Silêncio mínimo entre encerrar uma faixa e iniciar a próxima. */
   stopToPlayGapTicks: 4,
   /** Intervalo entre tentativas quando playMusic lança uma exceção. */
   retryGapTicks: 12,
@@ -726,12 +726,11 @@ function logPlayMusicError(stage, error) {
 
 /**
  * Retorna sucesso e SoundInstance quando disponibilizado pelo runtime.
- * initialVolume permite começar uma instância controlável em silêncio antes
- * do fade-in. O segundo formato é reservado à compatibilidade legada.
+ * O segundo formato preserva compatibilidade com runtimes que rejeitam a
+ * opção volume, sem alterar o volume normal da nova faixa.
  */
-function tryPlayMusic(player, eventId, initialVolume = CONFIG.volume, allowLegacyOptions = true) {
-  const attempts = [{ loop: true, volume: initialVolume }];
-  if (allowLegacyOptions) attempts.push({ loop: true });
+function tryPlayMusic(player, eventId) {
+  const attempts = [{ loop: true, volume: CONFIG.volume }, { loop: true }];
 
   for (let i = 0; i < attempts.length; i++) {
     try {
@@ -765,8 +764,8 @@ function finishSwitch(state, generation, eventId, played, instance = null) {
 
 /**
  * Troca estritamente sequencial: nunca há duas músicas audíveis ao mesmo
- * tempo. Quando há SoundInstance, a antiga sofre fade-out e é encerrada
- * antes de criar a nova; a nova começa em volume zero e recebe fade-in.
+ * tempo. Quando há SoundInstance, a antiga sofre fade-out e é encerrada;
+ * há um intervalo de silêncio antes da nova começar no volume normal.
  * Todos os callbacks verificam a geração, para que uma troca cancelada não
  * possa parar ou iniciar áudio de uma troca posterior.
  */
@@ -784,11 +783,20 @@ function switchToEvent(player, eventId, reason = "situation", options = {}) {
   state.pendingEvent = eventId;
   state.switching = true;
 
-  // Não deixe uma instância aposentada sobreviver a uma troca mais nova.
-  for (const oldInstance of state.retiringSoundInstances) stopSoundInstanceSafe(oldInstance);
+  // Uma troca nova cancela um fade pendente e encerra a instância antiga.
+  // Também limpa a referência ativa: ela já não representa música tocando.
+  let retiredCurrentInstance = false;
+  for (const oldInstance of state.retiringSoundInstances) {
+    stopSoundInstanceSafe(oldInstance);
+    if (oldInstance === state.currentSoundInstance) retiredCurrentInstance = true;
+  }
   state.retiringSoundInstances.clear();
+  if (retiredCurrentInstance) {
+    state.currentSoundInstance = null;
+    state.currentEvent = null;
+  }
 
-  const playAttempt = (attempt, useControllableStart = true) => {
+  const playAttempt = (attempt) => {
     const current = getState(player);
     if (!isCurrentSwitch(current, generation, eventId)) return;
     if (!options.allowWhileDead && !isPlayerUsable(player)) {
@@ -796,11 +804,7 @@ function switchToEvent(player, eventId, reason = "situation", options = {}) {
       return;
     }
 
-    // Um runtime com SoundInstance inicia em silêncio; o fade-in só ocorre
-    // depois de a instância anterior já ter sido encerrada.
-    const result = useControllableStart
-      ? tryPlayMusic(player, eventId, 0, false)
-      : tryPlayMusic(player, eventId);
+    const result = tryPlayMusic(player, eventId);
     if (!result.success) {
       if (attempt < 2) {
         system.runTimeout(() => playAttempt(attempt + 1), CONFIG.retryGapTicks);
@@ -810,42 +814,8 @@ function switchToEvent(player, eventId, reason = "situation", options = {}) {
       return;
     }
 
-    const duration = Math.max(0, Number(options.transitionSeconds ?? CONFIG.transitions.ambient) || 0);
-
-    // API antiga/retorno sem handle: encerra a tentativa iniciada em zero e
-    // volta ao caminho legado. Ainda não existe outra música, portanto não
-    // há sobreposição sonora.
-    if (!isControllableSoundInstance(result.instance)) {
-      if (!useControllableStart) {
-        // Fallback legado já iniciou a única faixa depois de stopMusic().
-        finishSwitch(current, generation, eventId, true, result.instance);
-        return;
-      }
-      stopMusicSafe(player);
-      system.runTimeout(() => {
-        const latest = getState(player);
-        if (!isCurrentSwitch(latest, generation, eventId)) return;
-        playAttempt(attempt, false);
-      }, CONFIG.stopToPlayGapTicks);
-      return;
-    }
-
-    const newInstance = result.instance;
-
-    // Fade-in da nova faixa.
-    try {
-      if (duration > 0) {
-        newInstance.setVolume(0);
-        newInstance.fade(duration, CONFIG.volume);
-      } else {
-        newInstance.setVolume(CONFIG.volume);
-      }
-    } catch (error) {
-      try { newInstance.setVolume(CONFIG.volume); } catch { /* mantém volume padrão */ }
-      logPlayMusicError(`fade-in ${eventId}`, error);
-    }
-
-    finishSwitch(current, generation, eventId, true, newInstance);
+    // A nova faixa não recebe fade: começa diretamente no volume configurado.
+    finishSwitch(current, generation, eventId, true, result.instance);
   };
 
   const retireCurrentThenPlay = () => {
@@ -860,7 +830,8 @@ function switchToEvent(player, eventId, reason = "situation", options = {}) {
       if (oldInstance) stopSoundInstanceSafe(oldInstance);
       if (latest.currentSoundInstance === oldInstance) latest.currentSoundInstance = null;
       latest.currentEvent = null;
-      system.runTimeout(() => playAttempt(0), options.delayTicks ?? 1);
+      // Mesmo nas trocas urgentes existe silêncio depois de parar a faixa.
+      system.runTimeout(() => playAttempt(0), Math.max(CONFIG.stopToPlayGapTicks, options.delayTicks ?? 0));
     };
 
     if (isControllableSoundInstance(oldInstance)) {
@@ -879,7 +850,7 @@ function switchToEvent(player, eventId, reason = "situation", options = {}) {
       stopSoundInstanceSafe(oldInstance);
       current.currentSoundInstance = null;
       current.currentEvent = null;
-      system.runTimeout(() => playAttempt(0), options.delayTicks ?? 1);
+      system.runTimeout(() => playAttempt(0), Math.max(CONFIG.stopToPlayGapTicks, options.delayTicks ?? 0));
       return;
     }
 
@@ -913,7 +884,6 @@ function forceReplay(player) {
   const state = getState(player);
   const eventId = state.currentEvent || state.desiredEvent;
   if (!eventId) return;
-  state.currentEvent = null;
   switchToEvent(player, eventId, "replay", { force: true });
 }
 
@@ -1595,4 +1565,4 @@ function openMenu(player) {
   }).catch(() => {});
 }
 
-console.warn("[Dynamic Soundtrack] v5.5 — transições sequenciais Bedrock 26.70.");
+console.warn("[Dynamic Soundtrack] v5.5 — fade-out, silêncio e troca Bedrock 26.70.");
