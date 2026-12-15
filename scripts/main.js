@@ -368,6 +368,16 @@ const CONFIG = {
   },
 
   /**
+   * EXCEÇÃO ÚNICA: vila é a única estrutura com música por horário. Todas
+   * as demais estruturas — atuais e futuras — usam uma situação única, sem
+   * sufixos _day/_night. A vila é resolvida no contexto ambiente para manter
+   * a prioridade contextual já definida pela cascata de situações.
+   */
+  timeAwareStructureSituations: {
+    "minecraft:village": { day: "village_day", night: "village_night" }
+  },
+
+  /**
    * Ordem determinística quando o motor informa estruturas sobrepostas
    * (por exemplo, mineshaft dentro de stronghold). A mais específica vence;
    * assim a música não oscila conforme a ordem interna da API.
@@ -506,6 +516,13 @@ function inGroup(biomeId, group) {
  */
 function eventForSituation(situation) {
   return CONFIG.situationToEvent[situation] || null;
+}
+
+/** Retorna a variante horária somente para estruturas declaradas na exceção. */
+function timeAwareStructureSituation(featureId) {
+  const variants = CONFIG.timeAwareStructureSituations[String(featureId || "").toLowerCase()];
+  if (!variants) return null;
+  return isDaytime() ? variants.day : variants.night;
 }
 
 function isInCombat(state) {
@@ -1116,12 +1133,13 @@ function isNearAncientCityBlocks(player, state) {
  */
 function situationForStructureFeature(featureId) {
   const id = String(featureId || "").toLowerCase();
+  // Estruturas por horário são resolvidas no ponto de prioridade próprio.
+  // Atualmente esta condição só pode ser verdadeira para minecraft:village.
+  if (CONFIG.timeAwareStructureSituations[id]) return null;
   const situation = CONFIG.structureFeatures[id] || CONFIG.futureStructureFeatures[id];
   if (situation && eventForSituation(situation)) return situation;
 
-  // Vila já tem faixas dia/noite e é resolvida mais abaixo, no contexto
-  // ambiente. Não é um aviso nem uma estrutura sem suporte.
-  if (!id || id === "minecraft:village") return null;
+  if (!id) return null;
 
   if (!unconfiguredStructureFeaturesLogged.has(id)) {
     unconfiguredStructureFeaturesLogged.add(id);
@@ -1247,7 +1265,9 @@ function resolveAmbientContext(player, state) {
    * a estrutura oficial via OR — o que existir primeiro basta.
    */
   const inVillageStructure = (getGeneratedStructuresAt(player, state) || []).includes("minecraft:village");
-  if (inVillageStructure || hasNearbyType(player, "minecraft:villager", 40)) return withDayNight("village");
+  if (inVillageStructure || hasNearbyType(player, "minecraft:villager", 40)) {
+    return timeAwareStructureSituation("minecraft:village");
+  }
   // Prioridade 12 (floresta) checada antes das demais — prioridade 13 (biomas).
   // Um local só pertence a um bioma por vez, então isso não muda o resultado
   // hoje; formaliza a ordem pedida caso as listas de bioma mudem no futuro.
